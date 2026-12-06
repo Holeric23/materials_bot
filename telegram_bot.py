@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from html import escape
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -19,7 +20,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")  # Токен, который выдал 
 LINK_URL = os.getenv("LINK_URL", "")  # Например, "https://example.com/download".
 FILE_PATH = os.getenv("FILE_PATH", "")  # Например, "guide.pdf" рядом со скриптом.
 
-# Для выдачи сразу после /start оставьте CHANNEL_ID пустым.
+# Оставьте CHANNEL_ID пустым, чтобы кнопка выдачи появилась без проверки подписки.
 # Для проверки подписки укажите "@channel_name" или числовой ID, например -1001234567890.
 # Добавьте бота в администраторы канала.
 CHANNEL_ID = os.getenv("CHANNEL_ID", "")
@@ -28,6 +29,15 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "")  # Для @channel_name можно о
 # -----------------------------------------------------------------
 
 CHECK_SUBSCRIPTION = "check_subscription"
+CLAIM_CHECKLIST = "claim_checklist"
+GREETING = "привет! здесь можно забрать наш чек-лист крутого резюме 💌"
+CHECKLIST_CAPTION = (
+    "лови чек-лист 🤍 внутри 15 пунктов, по которым можно пройтись перед следующим откликом\n\n"
+    "а мы помогаем специалистам сделать поиск работы ПРОЩЕ. "
+    "Соберем сайт-портфолио из одного сообщения/гс\n\n"
+    '<a href="https://proshe.work/">наш сайт</a> · '
+    '<a href="https://proshe.work/#rec5934332201">отзывы о ПРОЩЕ</a>'
+)
 MAX_FILE_SIZE = 50 * 1024 * 1024
 MEMBER_STATUSES = {"creator", "administrator", "member"}
 
@@ -107,9 +117,48 @@ def send_message(chat_id, text, **options):
     telegram("sendMessage", {"chat_id": chat_id, "text": text, **options})
 
 
+def answer_callback(callback_id, **options):
+    telegram("answerCallbackQuery", {"callback_query_id": callback_id, **options})
+
+
+def show_checklist_prompt(chat_id, subscribed, channel_url, *, message_id=None):
+    text = GREETING
+    if subscribed is False:
+        text += "\n\nподпишись на канал ПРОЩЕ и нажми «Проверить подписку»"
+        keyboard = [
+            [{"text": "Канал ПРОЩЕ", "url": channel_url}],
+            [{"text": "Проверить подписку", "callback_data": CHECK_SUBSCRIPTION}],
+        ]
+    else:
+        if subscribed:
+            text += "\n\nПодписка нашлась"
+        keyboard = [[{"text": "Забрать чек-лист", "callback_data": CLAIM_CHECKLIST}]]
+
+    reply_markup = {"inline_keyboard": keyboard}
+    if message_id is None:
+        send_message(chat_id, text, reply_markup=reply_markup)
+        return
+
+    try:
+        telegram("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "reply_markup": reply_markup,
+        })
+    except TelegramError as error:
+        if error.code != 400 or "message is not modified" not in str(error).lower():
+            raise
+
+
 def send_material(chat_id, link, file_path):
     if file_path is None:
-        send_message(chat_id, link, link_preview_options={"is_disabled": True})
+        send_message(
+            chat_id,
+            f"{CHECKLIST_CAPTION}\n\n{escape(link)}",
+            parse_mode="HTML",
+            link_preview_options={"is_disabled": True},
+        )
         return
 
     with file_path.open("rb") as file:
@@ -121,10 +170,14 @@ def send_material(chat_id, link, file_path):
     filename = file_path.name.translate(str.maketrans({
         '"': "%22", "\r": "%0D", "\n": "%0A", "\\": "%5C",
     }))
-    header = (
+    fields = {"chat_id": chat_id, "caption": CHECKLIST_CAPTION, "parse_mode": "HTML"}
+    header = "".join(
         f"--{boundary}\r\n"
-        'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
-        f"{chat_id}\r\n"
+        f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+        f"{value}\r\n"
+        for name, value in fields.items()
+    )
+    header += (
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
         "Content-Type: application/octet-stream\r\n\r\n"
@@ -135,9 +188,11 @@ def send_material(chat_id, link, file_path):
 
 def handle_update(update, link, file_path, channel_id, channel_url):
     callback = update.get("callback_query")
+    action = None
     if callback:
-        telegram("answerCallbackQuery", {"callback_query_id": callback["id"]})
-        if callback.get("data") != CHECK_SUBSCRIPTION:
+        action = callback.get("data")
+        if action not in {CHECK_SUBSCRIPTION, CLAIM_CHECKLIST}:
+            answer_callback(callback["id"])
             return
         message = callback.get("message", {})
     else:
@@ -152,30 +207,33 @@ def handle_update(update, link, file_path, channel_id, channel_url):
 
     chat_id = chat["id"]
     user = callback["from"] if callback else message["from"]
+    callback_id = callback["id"] if callback else None
     try:
+        subscribed = None
         if channel_id:
             member = telegram("getChatMember", {"chat_id": channel_id, "user_id": user["id"]})
             subscribed = member["status"] in MEMBER_STATUSES or member.get("is_member", False)
-            if not subscribed:
-                if callback:
-                    send_message(
-                        chat_id,
-                        "Подписка пока не найдена. Подпишитесь и нажмите «Проверить подписку» ещё раз.",
-                    )
-                else:
-                    send_message(
-                        chat_id,
-                        "Чтобы получить материал, подпишитесь на канал и нажмите «Проверить подписку».",
-                        reply_markup={"inline_keyboard": [
-                            [{"text": "Подписаться", "url": channel_url}],
-                            [{"text": "Проверить подписку", "callback_data": CHECK_SUBSCRIPTION}],
-                        ]},
-                    )
-                return
-        send_material(chat_id, link, file_path)
+
+        if not callback:
+            show_checklist_prompt(chat_id, subscribed, channel_url)
+            return
+        if action == CHECK_SUBSCRIPTION and subscribed is False:
+            answer_callback(callback_id, text="Подписка пока не найдена")
+            return
+
+        answer_callback(callback_id)
+        callback_id = None
+        if action == CLAIM_CHECKLIST and subscribed is not False:
+            send_material(chat_id, link, file_path)
+        else:
+            show_checklist_prompt(chat_id, subscribed, channel_url, message_id=message["message_id"])
     except (OSError, TelegramError) as error:
         print(f"Ошибка обработки запроса: {error}", flush=True)
-        send_message(chat_id, "Сейчас не удалось выдать материал. Попробуйте ещё раз через /start.")
+        error_text = "Сейчас не удалось обработать запрос. Попробуй ещё раз через /start."
+        if callback_id is not None:
+            answer_callback(callback_id, text=error_text)
+        else:
+            send_message(chat_id, error_text)
 
 
 def main():
