@@ -16,11 +16,11 @@ from uuid import uuid4
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")  # Токен, который выдал @BotFather.
 
-# Заполните одно из двух полей. Второе оставьте пустым.
+# Эти настройки заменяют первый материал. Если оба поля пусты, используется PDF из репозитория.
 LINK_URL = os.getenv("LINK_URL", "")  # Например, "https://example.com/download".
 FILE_PATH = os.getenv("FILE_PATH", "")  # Например, "guide.pdf" рядом со скриптом.
 
-# Оставьте CHANNEL_ID пустым, чтобы кнопка выдачи появилась без проверки подписки.
+# Оставьте CHANNEL_ID пустым, чтобы меню появилось без проверки подписки.
 # Для проверки подписки укажите "@channel_name" или числовой ID, например -1001234567890.
 # Добавьте бота в администраторы канала.
 CHANNEL_ID = os.getenv("CHANNEL_ID", "")
@@ -30,9 +30,25 @@ CHANNEL_URL = os.getenv("CHANNEL_URL", "")  # Для @channel_name можно о
 
 CHECK_SUBSCRIPTION = "check_subscription"
 CLAIM_CHECKLIST = "claim_checklist"
-GREETING = "привет! здесь можно забрать наш чек-лист крутого резюме 💌"
-CHECKLIST_CAPTION = (
-    "лови чек-лист 🤍 внутри 15 пунктов, по которым можно пройтись перед следующим откликом\n\n"
+GREETING = "привет! здесь можно забрать материалы ПРОЩЕ для поиска работы 💌"
+MATERIALS = {
+    CLAIM_CHECKLIST: (
+        "Чек-лист резюме",
+        "ПРОЩЕ — Чек-лист резюме.pdf",
+        "лови чек-лист 🤍 внутри 15 пунктов, по которым можно пройтись перед следующим откликом",
+    ),
+    "claim_job_search": (
+        "50 мест для поиска работы",
+        "ПРОЩЕ — 50 мест для поиска работы.pdf",
+        "лови подборку 🤍 внутри 50 мест, где можно искать работу",
+    ),
+    "claim_cover_letters": (
+        "10 промптов для сопроводительных писем",
+        "ПРОЩЕ_—_10_промптов_для_сопроводительных_писем.pdf",
+        "лови 10 промптов для сопроводительных писем 🤍",
+    ),
+}
+PROSHE_FOOTER = (
     "а мы помогаем специалистам сделать поиск работы ПРОЩЕ. "
     "Соберем сайт-портфолио из одного сообщения/гс\n\n"
     '<a href="https://proshe.work/">наш сайт</a> · '
@@ -86,16 +102,22 @@ def read_settings():
         raise ValueError("Укажите токен из @BotFather в BOT_TOKEN.")
     link = LINK_URL.strip()
     file_name = FILE_PATH.strip()
-    if bool(link) == bool(file_name):
-        raise ValueError("Заполните одно из полей LINK_URL или FILE_PATH.")
+    if link and file_name:
+        raise ValueError("Для замены чек-листа заполните только одно из полей LINK_URL или FILE_PATH.")
 
-    file_path = None
-    if file_name:
-        file_path = Path(__file__).resolve().parent / Path(file_name).expanduser()
+    script_dir = Path(__file__).resolve().parent
+    file_paths = {}
+    for action, (_, bundled_file, _) in MATERIALS.items():
+        if action == CLAIM_CHECKLIST and link:
+            file_paths[action] = None
+            continue
+        name = (file_name or bundled_file) if action == CLAIM_CHECKLIST else bundled_file
+        file_path = script_dir / Path(name).expanduser()
         if not file_path.is_file():
             raise ValueError(f"Файл не найден: {file_path}")
         if file_path.stat().st_size > MAX_FILE_SIZE:
-            raise ValueError("Укажите файл до 50 МБ или используйте LINK_URL.")
+            raise ValueError(f"Файл превышает лимит в 50 МБ: {file_path}")
+        file_paths[action] = file_path
 
     channel_id = str(CHANNEL_ID).strip()
     channel_url = CHANNEL_URL.strip()
@@ -110,7 +132,7 @@ def read_settings():
                 raise ValueError(f"Укажите полную ссылку с https:// или http:// в {label}.")
     if channel_id.lstrip("-").isdigit():
         channel_id = int(channel_id)
-    return link, file_path, channel_id, channel_url
+    return link, file_paths, channel_id, channel_url
 
 
 def send_message(chat_id, text, **options):
@@ -121,7 +143,7 @@ def answer_callback(callback_id, **options):
     telegram("answerCallbackQuery", {"callback_query_id": callback_id, **options})
 
 
-def show_checklist_prompt(chat_id, subscribed, channel_url, *, message_id=None):
+def show_materials_menu(chat_id, subscribed, channel_url, *, message_id=None):
     text = GREETING
     if subscribed is False:
         text += "\n\nподпишись на канал ПРОЩЕ и нажми «Проверить подписку»"
@@ -132,7 +154,11 @@ def show_checklist_prompt(chat_id, subscribed, channel_url, *, message_id=None):
     else:
         if subscribed:
             text += "\n\nПодписка нашлась"
-        keyboard = [[{"text": "Забрать чек-лист", "callback_data": CLAIM_CHECKLIST}]]
+        text += "\n\nвыбери, что хочешь забрать. можно взять все три 🤍"
+        keyboard = [
+            [{"text": title, "callback_data": action}]
+            for action, (title, _, _) in MATERIALS.items()
+        ]
 
     reply_markup = {"inline_keyboard": keyboard}
     if message_id is None:
@@ -151,11 +177,11 @@ def show_checklist_prompt(chat_id, subscribed, channel_url, *, message_id=None):
             raise
 
 
-def send_material(chat_id, link, file_path):
+def send_material(chat_id, link, file_path, caption):
     if file_path is None:
         send_message(
             chat_id,
-            f"{CHECKLIST_CAPTION}\n\n{escape(link)}",
+            f"{caption}\n\n{escape(link)}",
             parse_mode="HTML",
             link_preview_options={"is_disabled": True},
         )
@@ -170,7 +196,7 @@ def send_material(chat_id, link, file_path):
     filename = file_path.name.translate(str.maketrans({
         '"': "%22", "\r": "%0D", "\n": "%0A", "\\": "%5C",
     }))
-    fields = {"chat_id": chat_id, "caption": CHECKLIST_CAPTION, "parse_mode": "HTML"}
+    fields = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
     header = "".join(
         f"--{boundary}\r\n"
         f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
@@ -186,12 +212,12 @@ def send_material(chat_id, link, file_path):
     telegram("sendDocument", body=body, content_type=f"multipart/form-data; boundary={boundary}", timeout=120)
 
 
-def handle_update(update, link, file_path, channel_id, channel_url):
+def handle_update(update, link, file_paths, channel_id, channel_url):
     callback = update.get("callback_query")
     action = None
     if callback:
         action = callback.get("data")
-        if action not in {CHECK_SUBSCRIPTION, CLAIM_CHECKLIST}:
+        if action != CHECK_SUBSCRIPTION and action not in MATERIALS:
             answer_callback(callback["id"])
             return
         message = callback.get("message", {})
@@ -215,7 +241,7 @@ def handle_update(update, link, file_path, channel_id, channel_url):
             subscribed = member["status"] in MEMBER_STATUSES or member.get("is_member", False)
 
         if not callback:
-            show_checklist_prompt(chat_id, subscribed, channel_url)
+            show_materials_menu(chat_id, subscribed, channel_url)
             return
         if action == CHECK_SUBSCRIPTION and subscribed is False:
             answer_callback(callback_id, text="Подписка пока не найдена")
@@ -223,10 +249,11 @@ def handle_update(update, link, file_path, channel_id, channel_url):
 
         answer_callback(callback_id)
         callback_id = None
-        if action == CLAIM_CHECKLIST and subscribed is not False:
-            send_material(chat_id, link, file_path)
+        if action in MATERIALS and subscribed is not False:
+            _, _, intro = MATERIALS[action]
+            send_material(chat_id, link, file_paths[action], f"{intro}\n\n{PROSHE_FOOTER}")
         else:
-            show_checklist_prompt(chat_id, subscribed, channel_url, message_id=message["message_id"])
+            show_materials_menu(chat_id, subscribed, channel_url, message_id=message["message_id"])
     except (OSError, TelegramError) as error:
         print(f"Ошибка обработки запроса: {error}", flush=True)
         error_text = "Сейчас не удалось обработать запрос. Попробуй ещё раз через /start."
@@ -237,7 +264,7 @@ def handle_update(update, link, file_path, channel_id, channel_url):
 
 
 def main():
-    link, file_path, channel_id, channel_url = read_settings()
+    link, file_paths, channel_id, channel_url = read_settings()
     bot = telegram("getMe")
     if channel_id:
         member = telegram("getChatMember", {"chat_id": channel_id, "user_id": bot["id"]})
@@ -268,7 +295,7 @@ def main():
         for update in updates:
             offset = update["update_id"] + 1
             try:
-                handle_update(update, link, file_path, channel_id, channel_url)
+                handle_update(update, link, file_paths, channel_id, channel_url)
             except TelegramError as error:
                 print(f"Ошибка обработки запроса: {error}", flush=True)
 
