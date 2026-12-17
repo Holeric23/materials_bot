@@ -152,8 +152,6 @@ def show_materials_menu(chat_id, subscribed, channel_url, *, message_id=None):
             [{"text": "Проверить подписку", "callback_data": CHECK_SUBSCRIPTION}],
         ]
     else:
-        if subscribed:
-            text += "\n\nПодписка нашлась"
         text += "\n\nвыбери, что хочешь забрать. можно взять все три 🤍"
         keyboard = [
             [{"text": title, "callback_data": action}]
